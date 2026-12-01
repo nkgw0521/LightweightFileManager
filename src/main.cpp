@@ -499,7 +499,7 @@ protected:
 
 class FilePane final : public QWidget {
 public:
-    FilePane(const QString& startPath, const QStringList& savedPaths, const QStringList& savedLockedPaths, int selectedTab,
+    FilePane(const QString& startPath, const QStringList& savedPaths, const QStringList& savedLockedPaths, const QStringList& savedFilters, int selectedTab,
              std::function<void()> onChanged, QWidget* parent = nullptr)
         : QWidget(parent), m_path(startPath), m_onChanged(std::move(onChanged)) {
         setObjectName("filePane");
@@ -596,6 +596,7 @@ public:
             if (isTabLocked(index)) return;
             if (m_tabs->count() > 1) {
                 removeLockedTabIndex(index);
+                if (index < m_tabFilters.size()) m_tabFilters.removeAt(index);
                 m_tabs->removeTab(index);
                 if (m_tabs->count() > 0) m_tabs->setCurrentIndex(qMin(index, m_tabs->count() - 1));
                 notifyChanged();
@@ -616,10 +617,15 @@ public:
         connect(m_tabs, &QTabBar::tabMoved, this, [this](int from, int to) {
             moveLockedTabIndex(from, to);
             normalizeLockedTabs();
+            if (from < m_tabFilters.size() && to < m_tabFilters.size()) m_tabFilters.move(from, to);
         });
         connect(m_tabs, &QTabBar::currentChanged, this, [this](int index) {
             const auto destination = m_tabs->tabData(index).toString();
             if (!destination.isEmpty()) {
+                {
+                    const QSignalBlocker blocker(m_filterBar);
+                    m_filterBar->setText(m_tabFilters.value(index));
+                }
                 m_table->clearSelection();
                 m_path = destination;
                 m_pathBar->setText(QDir::toNativeSeparators(m_path));
@@ -633,13 +639,7 @@ public:
         connect(m_table, &QTableWidget::cellDoubleClicked, this, [this, pathBar](int row, int) {
             const auto* item = m_table->item(row, 0);
             if (!item) return;
-            const auto destination = item->data(Qt::UserRole).toString();
-            if (item->data(Qt::UserRole + 1).toBool() && QFileInfo(destination).isDir()) setPath(destination);
-            else if (QFileInfo(destination).suffix().compare(QStringLiteral("lnk"), Qt::CaseInsensitive) == 0) {
-                const auto target = shortcutTargetPath(destination);
-                if (QFileInfo(target).isDir()) setPath(target);
-                else QDesktopServices::openUrl(QUrl::fromLocalFile(destination));
-            } else QDesktopServices::openUrl(QUrl::fromLocalFile(destination));
+            openPath(item->data(Qt::UserRole).toString());
             pathBar->setText(QDir::toNativeSeparators(m_path));
         });
         connect(m_table, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
@@ -649,7 +649,12 @@ public:
             m_shiftContextMenuEvent = false;
             showContextMenu(position, requestShellMenu);
         });
-        connect(m_filterBar, &QLineEdit::textChanged, this, [this] { applyFilter(); });
+        connect(m_filterBar, &QLineEdit::textChanged, this, [this](const QString& text) {
+            const auto current = m_tabs->currentIndex();
+            if (current >= 0 && current < m_tabFilters.size()) m_tabFilters[current] = text;
+            applyFilter();
+            notifyChanged();
+        });
         addShortcut(QKeySequence::Copy, [this] { copySelection(false); });
         addShortcut(QKeySequence::Cut, [this] { copySelection(true); });
         addShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")), [this] { copySelectedPaths(); });
@@ -663,9 +668,9 @@ public:
 
         {
             const QSignalBlocker blocker(m_tabs);
-            for (const auto& path : savedPaths) {
-                const auto clean = QDir::cleanPath(path);
-                if (QFileInfo(clean).isDir()) addLocationTab(clean);
+            for (int i = 0; i < savedPaths.size(); ++i) {
+                const auto clean = QDir::cleanPath(savedPaths.at(i));
+                if (QFileInfo(clean).isDir()) addLocationTab(clean, savedFilters.value(i));
             }
             if (m_tabs->count() == 0) addLocationTab(startPath);
             m_tabs->setCurrentIndex(qBound(0, selectedTab, m_tabs->count() - 1));
@@ -683,6 +688,10 @@ public:
         }
         m_path = m_tabs->tabData(m_tabs->currentIndex()).toString();
         m_pathBar->setText(QDir::toNativeSeparators(m_path));
+        {
+            const QSignalBlocker blocker(m_filterBar);
+            m_filterBar->setText(m_tabFilters.value(m_tabs->currentIndex()));
+        }
         m_history = {m_path};
         m_historyIndex = 0;
         refresh();
@@ -692,6 +701,11 @@ public:
         QStringList paths;
         for (int i = 0; i < m_tabs->count(); ++i) paths.append(m_tabs->tabData(i).toString());
         return paths;
+    }
+    QStringList locationFilters() const {
+        QStringList filters;
+        for (int i = 0; i < m_tabs->count(); ++i) filters.append(m_tabFilters.value(i));
+        return filters;
     }
     QStringList lockedLocationPaths() const {
         QStringList values;
@@ -801,6 +815,8 @@ private:
     bool m_replayingHistory = false;
     bool m_shiftContextMenuEvent = false;
     QSet<int> m_lockedTabs;
+    QStringList m_tabFilters;
+    bool m_loading = false;
 
     bool isTabLocked(int index) const {
         return index >= 0 && m_lockedTabs.contains(index);
@@ -855,7 +871,7 @@ private:
         return name.isEmpty() ? QDir::toNativeSeparators(path) : name;
     }
 
-    void addLocationTab(const QString& path) {
+    void addLocationTab(const QString& path, const QString& filter = QString{}) {
         const auto clean = QDir::cleanPath(path);
         for (int i = 0; i < m_tabs->count(); ++i) {
             if (m_tabs->tabData(i).toString() == clean) {
@@ -863,6 +879,7 @@ private:
                 return;
             }
         }
+        m_tabFilters.append(filter);
         const auto index = m_tabs->addTab(folderLabel(clean));
         m_tabs->setTabData(index, clean);
         m_tabs->setCurrentIndex(index);
@@ -931,11 +948,15 @@ private:
         m_table->clearSelection();
         const auto utf8Path = m_path.toUtf8().toStdString();
         const auto requestId = ++m_requestId;
+        m_loading = true;
         auto* watcher = new QFutureWatcher<QString>(this);
         connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, requestId] {
             const auto json = watcher->result();
             watcher->deleteLater();
-            if (requestId == m_requestId) populate(json);
+            if (requestId == m_requestId) {
+                m_loading = false;
+                populate(json);
+            }
         });
         watcher->setFuture(QtConcurrent::run([utf8Path] {
             return rustString(read_directory(rust::Str(utf8Path.data(), utf8Path.size())));
@@ -1084,8 +1105,17 @@ private:
         const auto paths = selectedPaths();
 #if defined(Q_OS_WIN)
         if (requestShellMenu && paths.isEmpty()) {
+            QString reason;
+            const auto* hit = index.isValid() ? m_table->item(index.row(), 0) : nullptr;
+            const auto hitPath = hit ? hit->data(Qt::UserRole).toString() : QString{};
+            if (m_loading) reason = tr("folder list is still loading");
+            else if (!index.isValid()) reason = tr("no file/folder under the cursor");
+            else if (hitPath.isEmpty()) reason = tr("row has no path");
+            else if (!QFileInfo(hitPath).exists()) reason = tr("item no longer exists: %1").arg(QDir::toNativeSeparators(hitPath));
+            else reason = tr("item is not in the current folder: %1 (current: %2)")
+                              .arg(QDir::toNativeSeparators(hitPath), QDir::toNativeSeparators(m_path));
             if (auto* mainWindow = qobject_cast<QMainWindow*>(window()))
-                mainWindow->statusBar()->showMessage(tr("Shell menu: no item selected under the cursor"), 8000);
+                mainWindow->statusBar()->showMessage(tr("Shell menu not shown: %1").arg(reason), 10000);
         }
         if (requestShellMenu && !paths.isEmpty()) {
             QString shellMenuError;
@@ -1145,7 +1175,12 @@ private:
     void openSelection() {
         const auto paths = selectedPaths();
         if (paths.size() != 1) return;
-        const auto path = paths.first();
+        openPath(paths.first());
+    }
+
+    // Shared by Enter, the context menu and double-click so every route
+    // behaves the same (e.g. .bat/.cmd run in their own folder).
+    void openPath(const QString& path) {
         if (QFileInfo(path).isDir()) setPath(path);
 #if defined(Q_OS_WIN)
         else if (QFileInfo(path).suffix().compare(QStringLiteral("bat"), Qt::CaseInsensitive) == 0 ||
@@ -1320,6 +1355,7 @@ class MainWindow final : public QMainWindow {
     struct PaneState {
         QStringList paths;
         QStringList lockedPaths;
+        QStringList filters;
         int currentTab = 0;
     };
 
@@ -1649,6 +1685,7 @@ private:
                 }
                 for (const auto& path : paneObject.value("lockedPaths").toArray())
                     if (path.isString()) pane.lockedPaths.append(path.toString());
+                for (const auto& filter : paneObject.value("filters").toArray()) pane.filters.append(filter.toString());
                 pane.currentTab = paneObject.value("currentTab").toInt(0);
                 panes.append(pane);
             }
@@ -1684,7 +1721,7 @@ private:
         for (const auto& paneState : paneStates) {
             const auto initialPath = !paneState.paths.isEmpty() && QFileInfo(paneState.paths.first()).isDir()
                 ? paneState.paths.first() : QDir::homePath();
-            auto* pane = new FilePane(initialPath, paneState.paths, paneState.lockedPaths, paneState.currentTab,
+            auto* pane = new FilePane(initialPath, paneState.paths, paneState.lockedPaths, paneState.filters, paneState.currentTab,
                                       [this] { if (!m_restoring) saveSettings(); updateStatus(); }, workspace.splitter);
             attachPane(pane);
             workspace.splitter->addWidget(pane);
@@ -1814,7 +1851,7 @@ private:
             const auto path = workspace.panes.first()->currentPath();
             PaneState pane;
             pane.paths = {path};
-            auto* second = new FilePane(path, pane.paths, pane.lockedPaths, 0,
+            auto* second = new FilePane(path, pane.paths, pane.lockedPaths, pane.filters, 0,
                                         [this] { if (!m_restoring) saveSettings(); updateStatus(); }, workspace.splitter);
             attachPane(second);
             workspace.splitter->addWidget(second);
@@ -1933,6 +1970,7 @@ private:
                     if (entry.isString() && !entry.toString().isEmpty()) pane.paths.append(entry.toString());
                 for (const auto& entry : paneObject.value("lockedPaths").toArray())
                     if (entry.isString()) pane.lockedPaths.append(entry.toString());
+                for (const auto& entry : paneObject.value("filters").toArray()) pane.filters.append(entry.toString());
                 pane.currentTab = paneObject.value("currentTab").toInt(0);
                 panes.append(pane);
             }
@@ -1971,6 +2009,9 @@ private:
                 QJsonArray lockedPaths;
                 for (const auto& path : pane->lockedLocationPaths()) lockedPaths.append(path);
                 paneObject.insert("lockedPaths", lockedPaths);
+                QJsonArray filters;
+                for (const auto& filter : pane->locationFilters()) filters.append(filter);
+                paneObject.insert("filters", filters);
                 paneObject.insert("currentTab", pane->selectedTab());
                 paneArray.append(paneObject);
             }
