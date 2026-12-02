@@ -615,9 +615,9 @@ public:
             notifyChanged();
         });
         connect(m_tabs, &QTabBar::tabMoved, this, [this](int from, int to) {
+            if (from < m_tabFilters.size() && to < m_tabFilters.size()) m_tabFilters.move(from, to);
             moveLockedTabIndex(from, to);
             normalizeLockedTabs();
-            if (from < m_tabFilters.size() && to < m_tabFilters.size()) m_tabFilters.move(from, to);
         });
         connect(m_tabs, &QTabBar::currentChanged, this, [this](int index) {
             const auto destination = m_tabs->tabData(index).toString();
@@ -643,9 +643,7 @@ public:
             pathBar->setText(QDir::toNativeSeparators(m_path));
         });
         connect(m_table, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
-            // Event modifiers can be missing/stale in some states, so also query the live key state.
-            const auto requestShellMenu = m_shiftContextMenuEvent
-                || QGuiApplication::queryKeyboardModifiers().testFlag(Qt::ShiftModifier);
+            const auto requestShellMenu = m_shiftContextMenuEvent;
             m_shiftContextMenuEvent = false;
             showContextMenu(position, requestShellMenu);
         });
@@ -670,7 +668,7 @@ public:
             const QSignalBlocker blocker(m_tabs);
             for (int i = 0; i < savedPaths.size(); ++i) {
                 const auto clean = QDir::cleanPath(savedPaths.at(i));
-                if (QFileInfo(clean).isDir()) addLocationTab(clean, savedFilters.value(i));
+                if (QFileInfo(clean).isDir()) addLocationTab(clean, savedFilters.value(i), true);
             }
             if (m_tabs->count() == 0) addLocationTab(startPath);
             m_tabs->setCurrentIndex(qBound(0, selectedTab, m_tabs->count() - 1));
@@ -853,6 +851,7 @@ private:
             if (i != target) {
                 m_tabs->moveTab(i, target);
                 locked.move(i, target);
+                if (i < m_tabFilters.size() && target < m_tabFilters.size()) m_tabFilters.move(i, target);
             }
             ++target;
         }
@@ -1298,8 +1297,9 @@ private:
             QString error;
             const auto cleanSource = QDir::cleanPath(source);
             const auto cleanDestination = QDir::cleanPath(destination);
-            if (replace && cleanDestination.startsWith(cleanSource + QLatin1Char('/'), Qt::CaseInsensitive)) {
-                error = tr("cannot replace: the destination is inside the source");
+            if (replace && (cleanDestination.startsWith(cleanSource + QLatin1Char('/'), Qt::CaseInsensitive)
+                            || cleanSource.startsWith(cleanDestination + QLatin1Char('/'), Qt::CaseInsensitive))) {
+                error = tr("cannot replace: the source and destination contain each other");
             } else if (moving && replace) {
                 // Replace the destination safely first, then remove the original.
                 error = coreCopyPathReplace(source, destination);

@@ -12,6 +12,11 @@ rem release\ is only updated after the build, the ZIP check and the start-up tes
 
 cd /d "%~dp0"
 
+rem Make sure this is the repository root, not an install/extract folder.
+set "MISSING="
+for %%F in (CMakeLists.txt Cargo.toml crates\fm-core\Cargo.toml crates\fm-core\src\lib.rs src\main.cpp src\app.rc src\app.ico src\app-icon.svg release\LightweightFileManager-windows-x64.zip) do if not exist "%~dp0%%F" set "MISSING=%%F"
+if defined MISSING goto not_repo
+
 set "NEWVER=%~1"
 set "VSDEVCMD=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat"
 set "CMAKE=C:\Program Files\CMake\bin\cmake.exe"
@@ -56,6 +61,12 @@ echo   git add CMakeLists.txt src release
 echo   git commit
 pause
 exit /b 0
+
+:not_repo
+echo Required file not found: %MISSING%
+echo Run this script from the repository root (the folder that has CMakeLists.txt, src\ and crates\).
+echo Do not run it from the extracted distribution folder.
+goto failed
 
 :failed
 echo.
