@@ -589,7 +589,7 @@ public:
             setPath(pathBar->text());
         });
         connect(addTabButton, &QToolButton::clicked, this, [this] {
-            addLocationTab(m_path);
+            addLocationTab(m_path, QString{}, true);
             notifyChanged();
         });
         connect(m_tabs, &QTabBar::tabCloseRequested, this, [this](int index) {
@@ -737,7 +737,7 @@ public:
         if (parent != m_path) setPath(parent);
     }
     void refreshDirectory() { refresh(); }
-    void addLocationTabAtCurrent() { addLocationTab(m_path); notifyChanged(); }
+    void addLocationTabAtCurrent() { addLocationTab(m_path, QString{}, true); notifyChanged(); }
     void copySelectedItems() { copySelection(false); }
     void cutSelectedItems() { copySelection(true); }
     void pasteItems() { pasteClipboard(); }
@@ -871,9 +871,9 @@ private:
         return name.isEmpty() ? QDir::toNativeSeparators(path) : name;
     }
 
-    void addLocationTab(const QString& path, const QString& filter = QString{}) {
+    void addLocationTab(const QString& path, const QString& filter = QString{}, bool allowDuplicate = false) {
         const auto clean = QDir::cleanPath(path);
-        for (int i = 0; i < m_tabs->count(); ++i) {
+        for (int i = 0; i < m_tabs->count() && !allowDuplicate; ++i) {
             if (m_tabs->tabData(i).toString() == clean) {
                 m_tabs->setCurrentIndex(i);
                 return;
@@ -1065,6 +1065,28 @@ private:
         connect(shortcut, &QShortcut::activated, this, [action = std::move(action)] { action(); });
     }
 
+    void showStatusMessage(const QString& message, int milliseconds = 10000) const {
+        if (auto* mainWindow = qobject_cast<QMainWindow*>(window()))
+            mainWindow->statusBar()->showMessage(message, milliseconds);
+    }
+
+    // Explains why selectedPaths() is empty (used for status-bar diagnostics).
+    QString selectionDiagnostic(const QModelIndex& hit = QModelIndex{}) const {
+        if (m_loading) return tr("folder list is still loading");
+        auto index = hit;
+        if (!index.isValid()) {
+            const auto selected = m_table->selectionModel()->selectedRows();
+            if (selected.isEmpty()) return tr("no item is selected");
+            index = selected.first();
+        }
+        const auto* item = m_table->item(index.row(), 0);
+        const auto path = item ? item->data(Qt::UserRole).toString() : QString{};
+        if (path.isEmpty()) return tr("row has no path");
+        if (!QFileInfo(path).exists()) return tr("item no longer exists: %1").arg(QDir::toNativeSeparators(path));
+        return tr("item is not in the current folder: %1 (current: %2)")
+            .arg(QDir::toNativeSeparators(path), QDir::toNativeSeparators(m_path));
+    }
+
     QStringList selectedPaths() const {
         QStringList paths;
         QSet<int> rows;
@@ -1105,17 +1127,8 @@ private:
         const auto paths = selectedPaths();
 #if defined(Q_OS_WIN)
         if (requestShellMenu && paths.isEmpty()) {
-            QString reason;
-            const auto* hit = index.isValid() ? m_table->item(index.row(), 0) : nullptr;
-            const auto hitPath = hit ? hit->data(Qt::UserRole).toString() : QString{};
-            if (m_loading) reason = tr("folder list is still loading");
-            else if (!index.isValid()) reason = tr("no file/folder under the cursor");
-            else if (hitPath.isEmpty()) reason = tr("row has no path");
-            else if (!QFileInfo(hitPath).exists()) reason = tr("item no longer exists: %1").arg(QDir::toNativeSeparators(hitPath));
-            else reason = tr("item is not in the current folder: %1 (current: %2)")
-                              .arg(QDir::toNativeSeparators(hitPath), QDir::toNativeSeparators(m_path));
-            if (auto* mainWindow = qobject_cast<QMainWindow*>(window()))
-                mainWindow->statusBar()->showMessage(tr("Shell menu not shown: %1").arg(reason), 10000);
+            const auto reason = index.isValid() ? selectionDiagnostic(index) : tr("no file/folder under the cursor");
+            showStatusMessage(tr("Shell menu not shown: %1").arg(reason));
         }
         if (requestShellMenu && !paths.isEmpty()) {
             QString shellMenuError;
@@ -1275,7 +1288,6 @@ private:
                 auto* overwrite = choice.addButton(tr("上書き"), QMessageBox::AcceptRole);
                 auto* skip = choice.addButton(tr("スキップ"), QMessageBox::DestructiveRole);
                 auto* cancel = choice.addButton(tr("キャンセル"), QMessageBox::RejectRole);
-                overwrite->setEnabled(!moving);
                 choice.setDefaultButton(skip);
                 choice.setEscapeButton(cancel);
                 choice.exec();
@@ -1283,13 +1295,25 @@ private:
                 if (choice.clickedButton() == skip || choice.clickedButton() == nullptr) { skipped = true; continue; }
                 replace = choice.clickedButton() == overwrite;
             }
-            const auto error = moving ? coreMovePath(source, destination)
-                                      : replace ? coreCopyPathReplace(source, destination) : coreCopyPath(source, destination);
-            if (!error.isEmpty()) errors.append(QFileInfo(source).fileName() + QStringLiteral(": ") + error);
-            else {
-                affectedDirectories.append(QFileInfo(source).absolutePath());
-                movedAny = movedAny || moving;
+            QString error;
+            const auto cleanSource = QDir::cleanPath(source);
+            const auto cleanDestination = QDir::cleanPath(destination);
+            if (replace && cleanDestination.startsWith(cleanSource + QLatin1Char('/'), Qt::CaseInsensitive)) {
+                error = tr("cannot replace: the destination is inside the source");
+            } else if (moving && replace) {
+                // Replace the destination safely first, then remove the original.
+                error = coreCopyPathReplace(source, destination);
+                if (error.isEmpty()) {
+                    const auto removeError = coreRemovePath(source);
+                    if (!removeError.isEmpty()) error = tr("copied, but the original could not be removed: %1").arg(removeError);
+                }
+            } else {
+                error = moving ? coreMovePath(source, destination)
+                               : replace ? coreCopyPathReplace(source, destination) : coreCopyPath(source, destination);
             }
+            affectedDirectories.append(QFileInfo(source).absolutePath());
+            if (!error.isEmpty()) errors.append(QFileInfo(source).fileName() + QStringLiteral(": ") + error);
+            else movedAny = movedAny || moving;
         }
         refreshOpenPanes(affectedDirectories);
         if (!errors.isEmpty()) QMessageBox::warning(this, tr("貼り付けできません"), errors.join('\n'));
@@ -1323,7 +1347,10 @@ private:
 
     void deleteSelection() {
         const auto paths = selectedPaths();
-        if (paths.isEmpty()) return;
+        if (paths.isEmpty()) {
+            showStatusMessage(tr("Delete: nothing to delete: %1").arg(selectionDiagnostic()));
+            return;
+        }
         QMessageBox confirmation(this);
         confirmation.setWindowTitle(tr("削除の確認"));
         confirmation.setText(tr("選択した %1 件を完全に削除しますか？").arg(paths.size()));
@@ -1470,7 +1497,7 @@ public:
         auto* aboutAction = helpMenu->addAction(tr("バージョン情報"));
         connect(aboutAction, &QAction::triggered, this, [this] {
             QMessageBox::about(this, tr("Lightweight File Managerについて"),
-                               tr("Lightweight File Manager\nVersion 0.7.0\n\nRust + Qt 6 Widgets"));
+                               tr("Lightweight File Manager\nVersion 0.8.0\n\nRust + Qt 6 Widgets"));
         });
 
         auto* toolbar = new QToolBar(tr("ナビゲーション"), content);

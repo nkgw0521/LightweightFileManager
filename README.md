@@ -129,3 +129,14 @@ cmake --build build --parallel
 ## Windows配布版
 
 `release/LightweightFileManager-windows-x64.zip` をダウンロードして展開してください。QtのDLLとプラグイン、およびMicrosoft Visual C++ランタイムの公式インストーラーを同梱しています。フォルダー内の `lightweight-file-manager.exe` を起動し、ランタイム不足が表示された場合は `vc_redist.x64.exe` を実行してください。DLLやサブフォルダーはexeと同じ配布フォルダーに置いたまま使用してください。
+
+### リリースの作成（Windows、開発者向け）
+
+`release-windows.bat` でバージョン更新、ビルド、`release/` の更新までを実行します。
+
+```bat
+release-windows.bat 0.8.1   :: バージョンを0.8.1にしてから実行
+release-windows.bat         :: 現在のバージョンのまま実行
+```
+
+`release/` は、ビルド成功、ZIP内のexe一致確認、配布フォルダーでの5秒間の起動確認がすべて通った場合のみ更新されます。起動確認を省略する場合は `set SKIP_SMOKE=1` を設定してください。
