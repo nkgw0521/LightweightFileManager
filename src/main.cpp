@@ -1062,6 +1062,10 @@ private:
         auto* shortcut = new QShortcut(sequence, m_table);
         shortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(shortcut, &QShortcut::activated, this, [action = std::move(action)] { action(); });
+        // Qt ignores a key that matches two shortcuts; make that visible instead of failing silently.
+        connect(shortcut, &QShortcut::activatedAmbiguously, this, [this, sequence] {
+            showStatusMessage(tr("Shortcut %1 is ambiguous and was ignored").arg(sequence.toString(QKeySequence::NativeText)));
+        });
     }
 
     void showStatusMessage(const QString& message, int milliseconds = 10000) const {
@@ -1071,6 +1075,16 @@ private:
 
     // Explains why selectedPaths() is empty (used for status-bar diagnostics).
     QString selectionDiagnostic(const QModelIndex& hit = QModelIndex{}) const {
+        const auto* focus = QApplication::focusWidget();
+        const auto state = tr(" [selected=%1, loading=%2, focus=%3, tab=%4]")
+                               .arg(m_table->selectionModel()->selectedRows().size())
+                               .arg(m_loading ? 1 : 0)
+                               .arg(focus ? QString::fromLatin1(focus->metaObject()->className()) : QStringLiteral("none"))
+                               .arg(m_tabs->currentIndex());
+        return selectionReason(hit) + state;
+    }
+
+    QString selectionReason(const QModelIndex& hit) const {
         if (m_loading) return tr("folder list is still loading");
         auto index = hit;
         if (!index.isValid()) {
