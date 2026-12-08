@@ -135,8 +135,9 @@ cmake --build build --parallel
 `release-windows.bat` でバージョン更新、ビルド、`release/` の更新までを実行します。
 
 ```bat
-release-windows.bat 0.8.1   :: バージョンを0.8.1にしてから実行
-release-windows.bat         :: 現在のバージョンのまま実行
+release-windows.bat         :: パッチバージョンを自動で+1してから実行（例: 0.8.0 -> 0.8.1）
+release-windows.bat 0.9.0   :: バージョンを0.9.0に指定してから実行
+release-windows.bat keep    :: バージョンを変更せずに実行
 ```
 
 `release/` は、ビルド成功、ZIP内のexe一致確認、配布フォルダーでの5秒間の起動確認がすべて通った場合のみ更新されます。起動確認を省略する場合は `set SKIP_SMOKE=1` を設定してください。

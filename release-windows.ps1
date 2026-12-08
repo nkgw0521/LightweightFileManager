@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory = $true)][ValidateSet('version', 'package')][string]$Step,
     [string]$Version = '',
+    [switch]$Bump,
     [switch]$SkipSmokeTest
 )
 $ErrorActionPreference = 'Stop'
@@ -17,8 +18,15 @@ function Update-File([string]$path, [string]$pattern, [string]$replacement) {
 }
 
 if ($Step -eq 'version') {
+    $cmakePath = Join-Path $root 'CMakeLists.txt'
+    if ($Bump) {
+        $cmakeText = [System.IO.File]::ReadAllText($cmakePath, $utf8)
+        $match = [regex]::Match($cmakeText, 'project\(LightweightFileManager VERSION (\d+)\.(\d+)\.(\d+)')
+        if (-not $match.Success) { throw "Current version was not found in $cmakePath" }
+        $Version = '{0}.{1}.{2}' -f $match.Groups[1].Value, $match.Groups[2].Value, ([int]$match.Groups[3].Value + 1)
+    }
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 1.2.3 (got '$Version')" }
-    Update-File (Join-Path $root 'CMakeLists.txt') '(project\(LightweightFileManager VERSION )\d+\.\d+\.\d+' ('${1}' + $Version)
+    Update-File $cmakePath '(project\(LightweightFileManager VERSION )\d+\.\d+\.\d+' ('${1}' + $Version)
     Update-File (Join-Path $root 'src\main.cpp') '(Lightweight File Manager\\nVersion )\d+\.\d+\.\d+' ('${1}' + $Version)
     Write-Host "Version set to $Version (CMakeLists.txt, src\main.cpp)"
     exit 0

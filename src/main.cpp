@@ -446,11 +446,17 @@ public:
     std::function<QStringList()> selectedFilePaths;
     std::function<void(const QList<QUrl>&, const QPoint&)> filesDropped;
     std::function<void()> openSelected;
+    std::function<void()> deleteSelected;
 
 protected:
     void keyPressEvent(QKeyEvent* event) override {
         if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) && openSelected) {
             openSelected();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Delete && deleteSelected) {
+            deleteSelected();
             event->accept();
             return;
         }
@@ -583,6 +589,7 @@ public:
         m_table->selectedFilePaths = [this] { return selectedPaths(); };
         m_table->filesDropped = [this](const QList<QUrl>& urls, const QPoint& point) { dropUrls(urls, point); };
         m_table->openSelected = [this] { openSelection(); };
+        m_table->deleteSelected = [this] { deleteSelection(); };
 
         connect(pathBar, &QLineEdit::returnPressed, this, [this, pathBar] {
             activate();
@@ -641,6 +648,9 @@ public:
             if (!item) return;
             openPath(item->data(Qt::UserRole).toString());
             pathBar->setText(QDir::toNativeSeparators(m_path));
+            // Opening a directory refreshes the table asynchronously. Keep keyboard
+            // commands (especially Delete) directed at the file list afterward.
+            m_table->setFocus(Qt::MouseFocusReason);
         });
         connect(m_table, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
             const auto requestShellMenu = m_shiftContextMenuEvent;
@@ -1299,14 +1309,36 @@ private:
                 choice.setWindowTitle(tr("同名ファイルがあります"));
                 choice.setText(tr("%1 は既に存在します。").arg(QFileInfo(destination).fileName()));
                 auto* overwrite = choice.addButton(tr("上書き"), QMessageBox::AcceptRole);
+                auto* keepBoth = choice.addButton(tr("別名でコピー"), QMessageBox::ActionRole);
                 auto* skip = choice.addButton(tr("スキップ"), QMessageBox::DestructiveRole);
                 auto* cancel = choice.addButton(tr("キャンセル"), QMessageBox::RejectRole);
-                choice.setDefaultButton(skip);
+                choice.setDefaultButton(qobject_cast<QPushButton*>(keepBoth));
                 choice.setEscapeButton(cancel);
                 choice.exec();
                 if (choice.clickedButton() == cancel) { cancelled = true; break; }
                 if (choice.clickedButton() == skip || choice.clickedButton() == nullptr) { skipped = true; continue; }
                 replace = choice.clickedButton() == overwrite;
+                if (choice.clickedButton() == keepBoth) {
+                    const auto sourceName = QFileInfo(source).fileName();
+                    const auto sourceInfo = QFileInfo(sourceName);
+                    const auto base = sourceInfo.completeBaseName();
+                    const auto suffix = sourceInfo.completeSuffix();
+                    const auto suggestion = suffix.isEmpty() ? base + tr(" - コピー")
+                                                             : base + tr(" - コピー.") + suffix;
+                    bool accepted = false;
+                    const auto newName = QInputDialog::getText(this, tr("複製の名前"), tr("新しいファイル名"),
+                                                               QLineEdit::Normal, suggestion, &accepted).trimmed();
+                    if (!accepted || newName.isEmpty()) { skipped = true; continue; }
+                    const auto renamedDestination = QDir(destinationDirectory).filePath(newName);
+                    if (QFileInfo::exists(renamedDestination)) {
+                        errors.append(newName + tr(": その名前は既に使われています"));
+                        continue;
+                    }
+                    const auto copyError = coreCopyPath(source, renamedDestination);
+                    affectedDirectories.append(QFileInfo(source).absolutePath());
+                    if (!copyError.isEmpty()) errors.append(newName + QStringLiteral(": ") + copyError);
+                    continue;
+                }
             }
             QString error;
             const auto cleanSource = QDir::cleanPath(source);
@@ -1511,7 +1543,7 @@ public:
         auto* aboutAction = helpMenu->addAction(tr("バージョン情報"));
         connect(aboutAction, &QAction::triggered, this, [this] {
             QMessageBox::about(this, tr("Lightweight File Managerについて"),
-                               tr("Lightweight File Manager\nVersion 0.8.0\n\nRust + Qt 6 Widgets"));
+                               tr("Lightweight File Manager\nVersion 0.8.4\n\nRust + Qt 6 Widgets"));
         });
 
         auto* toolbar = new QToolBar(tr("ナビゲーション"), content);
