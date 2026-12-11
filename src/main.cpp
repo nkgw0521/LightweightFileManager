@@ -80,6 +80,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -474,7 +475,10 @@ protected:
 #if defined(Q_OS_WIN)
         // Some Windows applications inspect plain text instead of CF_HDROP.
         // Supply native paths there as well as the URL list used by Qt/Explorer.
-        mimeData->setText(paths.join(QStringLiteral("\r\n")));
+        QStringList nativePaths;
+        nativePaths.reserve(paths.size());
+        for (const auto& path : paths) nativePaths.append(QDir::toNativeSeparators(path));
+        mimeData->setText(nativePaths.join(QStringLiteral("\r\n")));
         QByteArray effect(sizeof(quint32), Qt::Uninitialized);
         qToLittleEndian<quint32>(1, reinterpret_cast<uchar*>(effect.data()));
         mimeData->setData(QStringLiteral("Preferred DropEffect"), effect);
@@ -1221,15 +1225,17 @@ private:
 #if defined(Q_OS_WIN)
         else if (QFileInfo(path).suffix().compare(QStringLiteral("bat"), Qt::CaseInsensitive) == 0 ||
                  QFileInfo(path).suffix().compare(QStringLiteral("cmd"), Qt::CaseInsensitive) == 0) {
-            // ShellExecute inherits the file manager's working directory for
-            // batch files. Start cmd explicitly with the containing folder as
-            // its working directory so relative paths inside the script work.
-            const auto scriptDirectory = QFileInfo(path).absolutePath();
-            if (!QProcess::startDetached(QStringLiteral("cmd.exe"),
-                                         {QStringLiteral("/c"), QDir::toNativeSeparators(path)},
-                                         scriptDirectory))
+            // Delegate batch-file execution to the Windows shell so it uses
+            // the same file association and command parsing as Explorer.
+            const QFileInfo script(path);
+            const auto nativePath = QDir::toNativeSeparators(script.absoluteFilePath());
+            const auto workingDirectory = QDir::toNativeSeparators(script.absolutePath());
+            const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(
+                nullptr, L"open", reinterpret_cast<LPCWSTR>(nativePath.utf16()), nullptr,
+                reinterpret_cast<LPCWSTR>(workingDirectory.utf16()), SW_SHOWNORMAL));
+            if (result <= 32)
                 QMessageBox::warning(this, tr("バッチファイルを実行できません"),
-                                     tr("このバッチファイルを実行できませんでした。"));
+                                     tr("Windows がこのバッチファイルを実行できませんでした（エラー %1）。").arg(result));
         }
 #endif
         else if (QFileInfo(path).suffix().compare(QStringLiteral("lnk"), Qt::CaseInsensitive) == 0) {
@@ -1543,7 +1549,7 @@ public:
         auto* aboutAction = helpMenu->addAction(tr("バージョン情報"));
         connect(aboutAction, &QAction::triggered, this, [this] {
             QMessageBox::about(this, tr("Lightweight File Managerについて"),
-                               tr("Lightweight File Manager\nVersion 0.8.4\n\nRust + Qt 6 Widgets"));
+                               tr("Lightweight File Manager\nVersion 0.8.8\n\nRust + Qt 6 Widgets"));
         });
 
         auto* toolbar = new QToolBar(tr("ナビゲーション"), content);
